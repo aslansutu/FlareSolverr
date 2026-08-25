@@ -106,6 +106,15 @@ _POST_INJECT_JS = """
 _CF_MITIGATED_HEADER = 'cf-mitigated'
 _CHALLENGE_STATUSES = frozenset({403, 429, 503})
 
+# The Turnstile widget lives in an iframe served from this origin, and renders its
+# checkbox a few seconds after the iframe itself appears. See _wait_for_turnstile_widget.
+_CF_WIDGET_IFRAME_URL = re.compile(
+    r'^https?://challenges\.cloudflare\.com/cdn-cgi/challenge-platform/')
+# Matched inside that iframe. The widget's aria-label is localised, the input is not.
+_CF_WIDGET_CHECKBOX_CSS = 'input[type="checkbox"]'
+# Measured at ~4s after the iframe appears; the rest is slack for a loaded host.
+_CF_WIDGET_READY_TIMEOUT_MS = 20000
+
 # Per-page state. Keyed weakly because Scrapling pools and recycles pages: the response
 # listener is attached once per page and finds the in-flight request through this map.
 _STATE_BY_PAGE: 'WeakKeyDictionary[Any, Any]' = WeakKeyDictionary()
@@ -166,6 +175,24 @@ def resolve_display_mode() -> Tuple[bool, bool]:
     if sys.platform.startswith('linux'):
         return False, True
     return True, False
+
+
+# A BCP-47 language tag, which is what a browser may report. Deliberately strict: the
+# point is to reject everything that is not one. See _browser_locale.
+_LANGUAGE_TAG = re.compile(r'^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$')
+
+
+def _browser_locale(lang: Optional[str]) -> Optional[str]:
+    """Convert a POSIX `LANG` into a language tag Chromium can report, or None.
+
+    The Python base image sets `LANG=C.UTF-8`, and `C`/`POSIX` mean "no localisation"
+    rather than a language. Forwarded to Chromium they become `navigator.language ===
+    'C'` and `Accept-Language: C` -- a fingerprint no real browser produces, and on its
+    own enough for Cloudflare to reject a Turnstile solve that otherwise went through.
+    """
+    # POSIX shape is language[_TERRITORY][.codeset][@modifier].
+    tag = (lang or '').split('.')[0].split('@')[0].replace('_', '-').strip()
+    return tag if _LANGUAGE_TAG.match(tag) else None
 
 
 def _proxy_to_scrapling(proxy: Optional[dict]) -> Optional[Any]:
@@ -300,6 +327,38 @@ async def _challenge_present(page) -> bool:
         return False
 
 
+async def _wait_for_turnstile_widget(page, budget_ms: int) -> bool:
+    """Wait until the Turnstile widget has rendered the checkbox that gets clicked.
+
+    Scrapling's solver stops waiting as soon as the widget *iframe* exists, then clicks
+    a fixed offset inside its bounding box. The iframe appears about 3.5s before the
+    checkbox inside it does, so that click lands on an empty widget and does nothing --
+    and the challenge never clears. Measured against 1337x.to: 0/3 solves clicking as
+    soon as the iframe is visible, 3/3 once the click waits for the checkbox.
+
+    Returns True when the widget is ready, False if the budget ran out or the challenge
+    went away on its own. Either way the caller still runs the solver, which re-detects.
+    """
+    timeout = min(_CF_WIDGET_READY_TIMEOUT_MS, max(0, budget_ms))
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        frame = page.frame(url=_CF_WIDGET_IFRAME_URL)
+        if frame is not None:
+            # noinspection PyBroadException
+            try:
+                if await frame.locator(_CF_WIDGET_CHECKBOX_CSS).count() > 0:
+                    return True
+            except Exception:
+                # The widget iframe is replaced when Cloudflare re-issues the challenge,
+                # which detaches the frame mid-poll; the next pass re-resolves it.
+                pass
+        elif not await _challenge_present(page):
+            return False
+        await page.wait_for_timeout(250)
+    logging.debug('Turnstile checkbox did not appear in time; solving anyway.')
+    return False
+
+
 @dataclass
 class _SessionEntry:
     session_id: str
@@ -328,6 +387,7 @@ class _RequestState:
     documents: List[Any] = field(default_factory=list)
     cookies: List[dict] = field(default_factory=list)
     challenge_seen: bool = False
+    cf_solve_attempted: bool = False
 
     def remaining_ms(self) -> int:
         return max(0, int((self.deadline - time.monotonic()) * 1000))
@@ -411,7 +471,11 @@ class _RequestState:
 
         logging.info(f'Cloudflare challenge detected ({challenge_type}); solving...')
         self.challenge_seen = True
+        # 'non-interactive' clears itself and never renders a checkbox to click.
+        if challenge_type != 'non-interactive':
+            await _wait_for_turnstile_widget(page, self.remaining_ms())
         await solve(page)
+        self.cf_solve_attempted = True
         stability = getattr(self.session, '_wait_for_page_stability', None)
         if stability is not None:
             await stability(page, True, False)
@@ -448,7 +512,13 @@ class _RequestState:
             await page.evaluate(_POST_INJECT_JS, form_html)
 
     async def _wait_for_challenge_to_clear(self, page) -> None:
-        deadline = min(self.deadline, time.monotonic() + 60)
+        # Cloudflare's solver has already polled for the clear and settled the page, so
+        # if its challenge is still up it is not going to lift on its own. Waiting the
+        # full minute again only burns `maxTimeout`, and the request then dies on the
+        # func_timeout instead of reporting the failure. Non-Cloudflare interstitials
+        # were never solved by anyone, so those still get the full budget.
+        budget = 5 if self.cf_solve_attempted else 60
+        deadline = min(self.deadline, time.monotonic() + budget)
         announced = False
         while time.monotonic() < deadline:
             if not await _challenge_present(page):
@@ -644,11 +714,11 @@ class ScraplingEngine:
             'retries': 1,                # FlareSolverr's maxTimeout is the retry budget
         }
 
-        language = os.environ.get('LANG', None)
+        language = _browser_locale(os.environ.get('LANG'))
         if language:
             # Scrapling sets --lang/--accept-lang browser-wide, which also covers Web
             # Workers; the context-level locale alone leaks the real language.
-            options['locale'] = language.replace('_', '-').split('.')[0]
+            options['locale'] = language
 
         if utils.USER_AGENT:
             options['useragent'] = utils.USER_AGENT

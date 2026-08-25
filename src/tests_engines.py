@@ -218,6 +218,27 @@ class TestDisplayMode(unittest.TestCase):
                 self.assertEqual((True, False), mod.resolve_display_mode())
 
 
+class TestBrowserLocale(unittest.TestCase):
+    """`LANG=C.UTF-8` reaching Chromium as a language is a Cloudflare-visible tell."""
+
+    def test_c_and_posix_are_not_languages(self):
+        mod = _scrapling_or_skip(self)
+        for value in ('C', 'C.UTF-8', 'POSIX', 'POSIX.UTF-8', 'c.utf-8'):
+            self.assertIsNone(mod._browser_locale(value), value)
+
+    def test_real_locales_become_language_tags(self):
+        mod = _scrapling_or_skip(self)
+        self.assertEqual('en-US', mod._browser_locale('en_US.UTF-8'))
+        self.assertEqual('tr-TR', mod._browser_locale('tr_TR.UTF-8'))
+        self.assertEqual('de-DE', mod._browser_locale('de_DE@euro'))
+        self.assertEqual('en', mod._browser_locale('en'))
+
+    def test_absent_or_unparsable_is_none(self):
+        mod = _scrapling_or_skip(self)
+        for value in (None, '', '   ', 'not a locale', 'ENGLISH', '123'):
+            self.assertIsNone(mod._browser_locale(value), value)
+
+
 class TestMediaBlocking(unittest.TestCase):
 
     def test_stylesheets_are_never_blocked(self):
